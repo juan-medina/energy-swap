@@ -1,0 +1,517 @@
+# SPDX-FileCopyrightText: 2026 Juan Medina
+# SPDX-License-Identifier: MIT
+
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build and package all targets without tagging, creating a GitHub Release, uploading to itch.io, or deploying Pages"
+        type: boolean
+        required: false
+        default: false
+      publish_itch:
+        description: "Upload packaged builds to itch.io via butler"
+        type: boolean
+        required: false
+        default: true
+      publish_pages:
+        description: "Deploy WebAssembly build to GitHub Pages"
+        type: boolean
+        required: false
+        default: true
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+jobs:
+  prepare:
+    name: Prepare tag
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Read version from resources/version/version.json
+        id: version
+        run: |
+          version=$(python3 - <<'EOF'
+          import json
+          with open("resources/version/version.json", encoding="utf-8") as f:
+              v = json.load(f)["version"]
+          print(f"{v['major']}.{v['minor']}.{v['patch']}")
+          EOF
+          )
+          if [ -z "$version" ]; then
+            echo "::error::Could not read version from resources/version/version.json"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+          echo "Preparing v$version (dry_run=${{ inputs.dry_run }})"
+
+      - name: Fail if tag already exists
+        if: ${{ !inputs.dry_run }}
+        run: |
+          tag="${{ steps.version.outputs.tag }}"
+          if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null 2>&1; then
+            echo "::error::Tag $tag already exists. Bump version in resources/version/version.json before releasing."
+            exit 1
+          fi
+
+      - name: Create and push tag
+        if: ${{ !inputs.dry_run }}
+        run: |
+          tag="${{ steps.version.outputs.tag }}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$tag" -m "Release $tag"
+          git push origin "$tag"
+
+  build:
+    name: Build ${{ matrix.artifact }}
+    needs: prepare
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact: web
+            archive: zip
+          - os: windows-latest
+            artifact: windows-64
+            arch: x64
+            archive: winzip
+          - os: windows-latest
+            artifact: windows-32
+            arch: Win32
+            archive: winzip
+          - os: ubuntu-latest
+            artifact: linux-64
+            archive: targz
+          - os: ubuntu-latest
+            artifact: linux-32
+            archive: targz
+          - os: macos-latest
+            artifact: macos
+            archive: macos-zip
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          lfs: true
+
+      - name: Verify LFS assets
+        run: |
+          if grep -rl "^version https://git-lfs" resources/ 2>/dev/null | grep -q .; then
+            echo "::error::LFS objects under resources/ were not fetched"
+            exit 1
+          fi
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+
+      - name: Set up Emscripten
+        if: matrix.artifact == 'web'
+        uses: mymindstorm/setup-emsdk@v14
+
+      - name: Install Linux 64-bit dependencies
+        if: matrix.artifact == 'linux-64'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libasound2-dev \
+            libx11-dev \
+            libxrandr-dev \
+            libxi-dev \
+            libgl1-mesa-dev \
+            libglu1-mesa-dev \
+            libxcursor-dev \
+            libxinerama-dev \
+            libgtk-3-dev \
+            pkg-config
+
+      - name: Install Linux 32-bit dependencies
+        if: matrix.artifact == 'linux-32'
+        run: |
+          sudo dpkg --add-architecture i386
+          sudo apt-get update
+          sudo apt-get install -y \
+            g++-multilib \
+            pkg-config \
+            libasound2-dev:i386 \
+            libx11-dev:i386 \
+            libxrandr-dev:i386 \
+            libxi-dev:i386 \
+            libgl1-mesa-dev:i386 \
+            libglu1-mesa-dev:i386 \
+            libxcursor-dev:i386 \
+            libxinerama-dev:i386 \
+            libgtk-3-dev:i386
+
+      - name: Install macOS dependencies
+        if: matrix.artifact == 'macos'
+        run: |
+          brew install pkg-config
+
+      - name: Build and stage Web
+        if: matrix.artifact == 'web'
+        run: |
+          emcmake cmake -S . -B build-web -DCMAKE_BUILD_TYPE=Release -DENABLE_VERSION_BUMP=OFF
+          cmake --build build-web --config Release
+          mkdir -p "publish/${{ matrix.artifact }}"
+          cp build-web/index.* "publish/${{ matrix.artifact }}/"
+          cp build-web/favicon.ico "publish/${{ matrix.artifact }}/"
+          cp LICENSE "publish/${{ matrix.artifact }}/"
+
+      - name: Build and stage Windows
+        if: startsWith(matrix.artifact, 'windows-')
+        run: |
+          cmake -S . -B build-windows -G "Visual Studio 17 2022" -A "${{ matrix.arch }}" \
+            -DENABLE_VERSION_BUMP=OFF \
+            -DCMAKE_POLICY_DEFAULT_CMP0091=NEW \
+            -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+          cmake --build build-windows --config Release
+          exe="build-windows/Release/energy-swap.exe"
+          if [ ! -f "$exe" ]; then
+            echo "::error::Executable not found: $exe"
+            exit 1
+          fi
+          resources="build-windows/Release/resources"
+          if [ ! -d "$resources" ]; then
+            echo "::error::Missing packaged resources folder at: $resources"
+            exit 1
+          fi
+          mkdir -p "publish/${{ matrix.artifact }}"
+          cp "$exe" "publish/${{ matrix.artifact }}/"
+          cp -r "$resources" "publish/${{ matrix.artifact }}/resources"
+          cp LICENSE "publish/${{ matrix.artifact }}/"
+
+      - name: Build and stage Linux 64-bit
+        if: matrix.artifact == 'linux-64'
+        run: |
+          cmake -S . -B build-linux -DCMAKE_BUILD_TYPE=Release -DENABLE_VERSION_BUMP=OFF
+          cmake --build build-linux --config Release
+          exe="build-linux/energy-swap"
+          if [ ! -f "$exe" ]; then
+            echo "::error::Executable not found: $exe"
+            exit 1
+          fi
+          resources="build-linux/resources"
+          if [ ! -d "$resources" ]; then
+            echo "::error::Missing packaged resources folder at: $resources"
+            exit 1
+          fi
+          mkdir -p "publish/${{ matrix.artifact }}"
+          cp "$exe" "publish/${{ matrix.artifact }}/"
+          chmod +x "publish/${{ matrix.artifact }}/energy-swap"
+          cp -r "$resources" "publish/${{ matrix.artifact }}/resources"
+          cp LICENSE "publish/${{ matrix.artifact }}/"
+
+      - name: Build and stage Linux 32-bit
+        if: matrix.artifact == 'linux-32'
+        env:
+          PKG_CONFIG_ALLOW_CROSS: "1"
+          PKG_CONFIG_PATH: /usr/lib/i386-linux-gnu/pkgconfig
+        run: |
+          cmake -S . -B build-linux -DCMAKE_BUILD_TYPE=Release -DENABLE_VERSION_BUMP=OFF \
+            -DCMAKE_C_FLAGS="-m32" -DCMAKE_CXX_FLAGS="-m32"
+          cmake --build build-linux --config Release
+          exe="build-linux/energy-swap"
+          if [ ! -f "$exe" ]; then
+            echo "::error::Executable not found: $exe"
+            exit 1
+          fi
+          file "$exe" | tee /dev/stderr | grep -q "32-bit"
+          resources="build-linux/resources"
+          if [ ! -d "$resources" ]; then
+            echo "::error::Missing packaged resources folder at: $resources"
+            exit 1
+          fi
+          mkdir -p "publish/${{ matrix.artifact }}"
+          cp "$exe" "publish/${{ matrix.artifact }}/"
+          chmod +x "publish/${{ matrix.artifact }}/energy-swap"
+          cp -r "$resources" "publish/${{ matrix.artifact }}/resources"
+          cp LICENSE "publish/${{ matrix.artifact }}/"
+
+      - name: Build and stage macOS Universal
+        if: matrix.artifact == 'macos'
+        run: |
+          v="${{ needs.prepare.outputs.version }}"
+          cmake -S . -B build-macos -DCMAKE_BUILD_TYPE=Release -DENABLE_VERSION_BUMP=OFF \
+            "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64"
+          cmake --build build-macos --config Release
+          exe="build-macos/energy-swap"
+          if [ ! -f "$exe" ]; then
+            echo "::error::Executable not found: $exe"
+            exit 1
+          fi
+          lipo_out=$(lipo -info "$exe")
+          echo "$lipo_out"
+          echo "$lipo_out" | grep -q "x86_64"
+          echo "$lipo_out" | grep -q "arm64"
+          resources="build-macos/resources"
+          if [ ! -d "$resources" ]; then
+            echo "::error::Missing packaged resources folder at: $resources"
+            exit 1
+          fi
+
+          app_dir="publish/macos/EnergySwap.app"
+          mkdir -p "$app_dir/Contents/MacOS" "$app_dir/Contents/Resources"
+          cp "$exe" "$app_dir/Contents/MacOS/energy-swap-bin"
+          cp -r "$resources" "$app_dir/Contents/MacOS/resources"
+
+          cat > "$app_dir/Contents/MacOS/energy-swap" <<'EOFSCRIPT'
+          #!/bin/bash
+          cd "$(dirname "$0")"
+          exec ./energy-swap-bin "$@"
+          EOFSCRIPT
+          chmod +x "$app_dir/Contents/MacOS/energy-swap" "$app_dir/Contents/MacOS/energy-swap-bin"
+
+          iconset_dir=$(mktemp -d)/icon.iconset
+          mkdir -p "$iconset_dir"
+          for size in 16 32 128 256 512; do
+            sips -z "$size" "$size" resources/icon/icon.png --out "$iconset_dir/icon_${size}x${size}.png" >/dev/null
+            size2x=$((size * 2))
+            if [ "$size2x" -le 512 ]; then
+              sips -z "$size2x" "$size2x" resources/icon/icon.png --out "$iconset_dir/icon_${size}x${size}@2x.png" >/dev/null
+            fi
+          done
+          iconutil -c icns "$iconset_dir" -o "$app_dir/Contents/Resources/icon.icns"
+
+          python3 - "$app_dir/Contents/Info.plist" "$v" <<'EOF'
+          import pathlib
+          import sys
+          import textwrap
+
+          plist_path, version = sys.argv[1], sys.argv[2]
+          content = textwrap.dedent(f"""\
+              <?xml version="1.0" encoding="UTF-8"?>
+              <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+              <plist version="1.0">
+              <dict>
+                <key>CFBundleName</key>
+                <string>EnergySwap</string>
+                <key>CFBundleDisplayName</key>
+                <string>Energy Swap</string>
+                <key>CFBundleIdentifier</key>
+                <string>com.juanmedina.energyswap</string>
+                <key>CFBundleVersion</key>
+                <string>{version}</string>
+                <key>CFBundleShortVersionString</key>
+                <string>{version}</string>
+                <key>CFBundleExecutable</key>
+                <string>energy-swap</string>
+                <key>CFBundlePackageType</key>
+                <string>APPL</string>
+                <key>CFBundleIconFile</key>
+                <string>icon.icns</string>
+                <key>LSMinimumSystemVersion</key>
+                <string>10.15</string>
+                <key>NSHighResolutionCapable</key>
+                <true/>
+              </dict>
+              </plist>
+          """)
+          pathlib.Path(plist_path).write_text(content, encoding="utf-8")
+          EOF
+          plutil -lint "$app_dir/Contents/Info.plist"
+
+          cp LICENSE publish/macos/
+
+      - name: Package
+        working-directory: publish/${{ matrix.artifact }}
+        run: |
+          v="${{ needs.prepare.outputs.version }}"
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          case "${{ matrix.archive }}" in
+            zip)
+              zip -r "$GITHUB_WORKSPACE/dist/energy-swap-$v-${{ matrix.artifact }}.zip" .
+              ;;
+            winzip)
+              out_zip=$(cygpath -w "$GITHUB_WORKSPACE/dist/energy-swap-$v-${{ matrix.artifact }}.zip")
+              pwsh -NoProfile -Command "Compress-Archive -Path * -DestinationPath '$out_zip' -Force"
+              ;;
+            targz)
+              tar -czf "$GITHUB_WORKSPACE/dist/energy-swap-$v-${{ matrix.artifact }}.tar.gz" .
+              ;;
+            macos-zip)
+              zip -r -y "$GITHUB_WORKSPACE/dist/energy-swap-$v-macos.zip" .
+              ;;
+            *)
+              echo "::error::Unknown archive type: ${{ matrix.archive }}"
+              exit 1
+              ;;
+          esac
+
+      - name: Upload packaged artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pkg-${{ matrix.artifact }}
+          path: dist
+          if-no-files-found: error
+
+  release:
+    name: GitHub Release
+    needs: [prepare, build]
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download packaged builds
+        uses: actions/download-artifact@v4
+        with:
+          pattern: pkg-*
+          path: dist
+          merge-multiple: true
+
+      - name: Extract release notes
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          python3 - <<'EOF'
+          import os
+          import pathlib
+          import re
+
+          version = os.environ["RELEASE_VERSION"]
+          text = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          capture = False
+          out = [f"# Energy Swap v{version}", ""]
+
+          for line in text.splitlines():
+              match = re.match(r"^##\s+v([0-9.]+)\b", line.strip())
+              if match:
+                  if match.group(1) == version:
+                      capture = True
+                      continue
+                  if capture:
+                      break
+              if not capture:
+                  continue
+              out.append(line)
+
+          pathlib.Path("release-notes.md").write_text("\n".join(out).strip() + "\n", encoding="utf-8")
+          EOF
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          v="${{ needs.prepare.outputs.version }}"
+          tag="${{ needs.prepare.outputs.tag }}"
+          gh release create "$tag" \
+            -t "$tag" \
+            -F release-notes.md \
+            "dist/energy-swap-$v-windows-64.zip" \
+            "dist/energy-swap-$v-windows-32.zip" \
+            "dist/energy-swap-$v-linux-64.tar.gz" \
+            "dist/energy-swap-$v-linux-32.tar.gz" \
+            "dist/energy-swap-$v-macos.zip"
+
+  itch:
+    name: itch.io ${{ matrix.channel }}
+    needs: [prepare, build]
+    if: ${{ !inputs.dry_run && inputs.publish_itch }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - artifact: windows-64
+            channel: windows-64
+            ext: zip
+          - artifact: windows-32
+            channel: windows-32
+            ext: zip
+          - artifact: linux-64
+            channel: linux-64
+            ext: tar.gz
+          - artifact: linux-32
+            channel: linux-32
+            ext: tar.gz
+          - artifact: macos
+            channel: mac
+            ext: zip
+          - artifact: web
+            channel: web
+            ext: zip
+
+    steps:
+      - name: Download packaged builds
+        uses: actions/download-artifact@v4
+        with:
+          pattern: pkg-*
+          path: dist
+          merge-multiple: true
+
+      - name: Install butler
+        run: |
+          curl -L -o butler.zip https://broth.itch.zone/butler/linux-amd64/LATEST/archive/default
+          unzip butler.zip
+          chmod +x butler
+          ./butler -V
+
+      - name: Push to itch.io
+        env:
+          BUTLER_API_KEY: ${{ secrets.BUTLER_API_KEY }}
+        run: |
+          v="${{ needs.prepare.outputs.version }}"
+          file="dist/energy-swap-$v-${{ matrix.artifact }}.${{ matrix.ext }}"
+          if [ "${{ matrix.channel }}" = "web" ]; then
+            mkdir -p web_build
+            unzip -q "$file" -d web_build
+            ./butler push web_build juanmedina/energy-swap:web --userversion "$v"
+          else
+            ./butler push "$file" "juanmedina/energy-swap:${{ matrix.channel }}" --userversion "$v"
+          fi
+
+  pages:
+    name: Deploy to GitHub Pages
+    needs: [prepare, build]
+    if: ${{ !inputs.dry_run && inputs.publish_pages }}
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Download web build
+        uses: actions/download-artifact@v4
+        with:
+          name: pkg-web
+          path: dist
+
+      - name: Prepare deployment folder
+        run: |
+          v="${{ needs.prepare.outputs.version }}"
+          mkdir -p deploy
+          unzip -q "dist/energy-swap-$v-web.zip" -d deploy
+
+      - name: Upload artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: deploy
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

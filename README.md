@@ -10,11 +10,13 @@
 
 You can download native builds or play instantly in your browser.
 
-- **Download native builds** — Get the latest Windows, linux or macOS builds from the Releases page: https://github.com/juan-medina/energy-swap/releases/
-  Windows: Requires Microsoft Visual C\+\+ Redistributable (x64).
+- **Play on itch.io (Web & downloads)** — https://juanmedina.itch.io/energy-swap
+
+- **Download native builds** — Get the latest Windows, Linux or macOS builds from the Releases page: https://github.com/juan-medina/energy-swap/releases/
+  Older CPUs: If the 64-bit build fails to launch, use the **32-bit / Legacy** build instead.
   macOS: Run `xattr -cr EnergySwap.app` before opening.
 
-- **Play in browser (WebAssembly)** — Run the game without installing: https://juan-medina.github.io/energy-swap/
+- **Play in browser (GitHub Pages / WebAssembly)** — Run the game without installing: https://juan-medina.github.io/energy-swap/
   Note: Use a modern browser with WebAssembly and WebGL support (Chrome, Edge, Firefox, Safari) for best results.
 
 - If you want to use a controller in the browser version sometimes you need to:
