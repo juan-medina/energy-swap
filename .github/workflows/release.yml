@@ -185,7 +185,7 @@ jobs:
       - name: Build and stage Windows
         if: startsWith(matrix.artifact, 'windows-')
         run: |
-          cmake -S . -B build-windows -G "Visual Studio 17 2022" -A "${{ matrix.arch }}" \
+          cmake -S . -B build-windows -A "${{ matrix.arch }}" \
             -DENABLE_VERSION_BUMP=OFF \
             -DCMAKE_POLICY_DEFAULT_CMP0091=NEW \
             -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
