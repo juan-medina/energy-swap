@@ -209,10 +209,10 @@ auto level_manager::parse_cosmic_range(const jsoncons::basic_json<char> &range) 
 		return pxe::error("cosmic range entry missing required uint fields");
 	}
 	cosmic_range new_range{};
-	new_range.from = range["from"].as<uint64_t>();		   // NOLINT(*-pro-bounds-avoid-unchecked-container-access)
-	new_range.to = range["to"].as<uint64_t>();			   // NOLINT(*-pro-bounds-avoid-unchecked-container-access)
-	new_range.energies = range["energies"].as<uint64_t>(); // NOLINT(*-pro-bounds-avoid-unchecked-container-access)
-	new_range.empty = range["empty"].as<uint64_t>();	   // NOLINT(*-pro-bounds-avoid-unchecked-container-access)
+	new_range.from = range["from"].as<size_t>();		   // NOLINT(*-pro-bounds-avoid-unchecked-container-access)
+	new_range.to = range["to"].as<size_t>();			   // NOLINT(*-pro-bounds-avoid-unchecked-container-access)
+	new_range.energies = range["energies"].as<size_t>(); // NOLINT(*-pro-bounds-avoid-unchecked-container-access)
+	new_range.empty = range["empty"].as<size_t>();	   // NOLINT(*-pro-bounds-avoid-unchecked-container-access)
 	return new_range;
 }
 
